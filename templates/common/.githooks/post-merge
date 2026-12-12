@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# 阶段 7 归档 hook（对应笔记 §4「归档的具体动作」、§11 第一周第 3 条）
+# 启用：git config core.hooksPath .githooks
+# 触发：阶段 6.5 `git merge --no-ff task/T-xxx` 成功返回之后
+# 身份：以你本人的 shell 身份运行（非 agent 会话），写入 deploy/ 与 decisions.md 不违反 §5.10
+#
+# 注意 Git 语义：post-merge 非零退出不会回滚已完成的 merge。
+# 本 hook 的「阻断」指——失败时打印 FAIL: 并让合并视为未完成，阶段 8 发布不得继续（§4 约定）。
+
+set -euo pipefail
+
+fail() {
+  echo "FAIL: post-merge: $*" >&2
+  exit 1
+}
+
+repo="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[ -n "$repo" ] || fail "不在 git 仓库中"
+cd "$repo"
+
+# --- 定位本次 merge 关联的任务号 T-xxx -----------------------------------
+# 优先显式环境变量（便于测试）；否则从 merge commit message 提取。
+# 约定：你本人执行 merge 时，commit message 里写明 T-xxx（例如 "Merge task/T-001 ..."）。
+tid="${TASK_ID:-}"
+if [ -z "$tid" ]; then
+  msg="$(git log -1 --pretty=%B 2>/dev/null || true)"
+  tid="$(printf '%s\n' "$msg" | grep -oE 'T-[0-9]{3}' | head -1 || true)"
+fi
+[ -n "$tid" ] || fail "未能定位任务号：请在 merge commit message 写 T-xxx，或设 TASK_ID 环境变量"
+
+task="tasks/${tid}.md"
+[ -f "$task" ] || fail "任务文件不存在：${task}"
+
+# --- 读取版本号（阶段 3 分配，§4 语义化版本号）----------------------------
+# 从整个 task 文件取第一个 vX.Y.Z：兼容笔记 §5.5 模板里「版本号」字段值带说明文字的写法
+version="$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' "$task" | head -1 || true)"
+[ -n "$version" ] || fail "task 未写语义化版本号（需在 ## 版本号 处写 vX.Y.Z）"
+
+# --- 定位 spec（优先 task 中显式路径，否则按任务号同名猜测）---------------
+spec="$(grep -oE 'specs/[^ )`]+\.md' "$task" | head -1 || true)"
+spec="${spec:-specs/${tid}.md}"
+[ -f "$spec" ] || fail "spec 文件不存在：${spec}（请在 task 中写明 specs/<功能>.md 路径）"
+
+# --- ① spec 快照写入 deploy/releases/<版本>/spec-snapshot.md --------------
+dest="deploy/releases/${version}/spec-snapshot.md"
+mkdir -p "$(dirname "$dest")"
+cp "$spec" "$dest" || fail "spec 快照写入失败：${dest}"
+
+# --- ② 决策追加到 decisions.md（§5.2 决策 3 字段：类型/理由/推翻条件）-----
+{
+  printf '\n'
+  printf '## %s 归档 %s %s\n' "$(date +%F)" "$tid" "$version"
+  printf '类型：决策\n'
+  printf '理由：阶段 6.5 合并 %s 成功（merge commit %s），按 §4 阶段 7 自动归档快照。\n' \
+    "$tid" "$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"
+  printf '推翻条件：spec 变更时按 §2 重新过闸并生成新快照。\n'
+} >> decisions.md || fail "decisions.md 追加失败"
+
+echo "归档完成：spec 快照 -> ${dest}；决策已追加 decisions.md"
+exit 0

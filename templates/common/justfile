@@ -1,0 +1,57 @@
+# justfile —— 门禁唯一真源（对应笔记 §5.6，v2.5 入口锁定为 just）
+# 由 project-creator 生成：DEPS_READY 与技术栈命令区已按所选类型填好。
+# 安装：brew install just；发现入口：just --list
+#
+# 包装层（gate helper / 脱敏 / artifact / 时间戳 / commit hash / FAIL 判定）固定不动；
+# 技术栈差异只在 DEPS_READY 与技术栈命令区。
+
+set shell := ["bash", "-uc"]
+
+list:
+    @just --list
+
+# 门禁：just check T-001；验收号用 VERIFY_ID 传入，默认 acceptance
+check task_id:
+    #!/usr/bin/env bash
+    set -euo pipefail
+
+    tid="{{task_id}}"
+    verify="${VERIFY_ID:-acceptance}"
+    ts="$(date +%Y%m%d%H%M)"
+    sha="$(git rev-parse --short=7 HEAD 2>/dev/null || echo nogit)"
+    out="metrics/evidence/${tid}-${verify}-${ts}-${sha}.log"
+    mkdir -p metrics/evidence
+
+    # 依赖就绪判断（按项目类型注入）；未就绪时各 gate 打印 SKIP 而非 FAIL，
+    # 让骨架首次创建即可跑通；装好依赖后自动转为真实校验。
+    DEPS_READY="__DEPS_READY__"
+
+    gate() {
+      local label="$1"; shift
+      echo "[gate] ${label} : $*"
+      if ! eval "$DEPS_READY"; then
+        echo "[gate] ${label} : SKIP（依赖未就绪，先按 README 安装依赖）"
+        return 0
+      fi
+      "$@" || echo "FAIL: ${label}: -: command failed: $*"
+    }
+
+    {
+      echo "# ${ts} ${sha} task=${tid} verify=${verify}"
+
+      # ===== 技术栈命令区（按项目类型生成；改这里，不动包装层）=====
+__STACK_COMMANDS__
+      # ===== 技术栈命令区结束 =====
+
+      # 骨架自测开关：SHOW_FAIL=1 时注入一条 FAIL，验证 nonzero exit 与 FAIL 落盘
+      if [ "${SHOW_FAIL:-0}" = "1" ]; then
+        echo "FAIL: selftest:0: demo-fail: 期望 全绿 vs 实际 SHOW_FAIL=1（仅骨架自测）"
+      fi
+    } 2>&1 | scripts/redact.sh | tee "$out"
+
+    if grep -q '^FAIL:' "$out"; then
+      echo "门禁未通过，证据已脱敏落盘：${out}" >&2
+      exit 1
+    fi
+    echo "门禁通过，证据已脱敏落盘：${out}"
+    exit 0

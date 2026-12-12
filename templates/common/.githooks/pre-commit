@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# 早拦 hook（笔记 §5.6 pre-commit 规范）
+# 作用域：只扫 staged 文件；失败阻断提交；输出遵循 FAIL: 格式
+# 与闸 3 关系：pre-commit 是早拦，不替代闸 3；闸 3 必须在阶段 5 后独立执行
+# 绕过：--no-verify 仅允许 L0，且当日写入 decisions.md（本 hook 不做判定，留给流程）
+
+set -euo pipefail
+
+fail() {
+  echo "FAIL: pre-commit: $*" >&2
+  exit 1
+}
+
+# 单一真源：调用 just check，不复制门禁命令（§5.6）
+command -v just >/dev/null 2>&1 || fail "未安装 just（brew install just）"
+
+# 从 staged 文件路径推断任务号；取不到则用 manual，由你手动传入 VERIFY_ID
+tid="$(git diff --cached --name-only | grep -oE 'T-[0-9]{3}' | head -1 || true)"
+tid="${tid:-manual}"
+
+# 只跑受影响模块在全量门禁之前——骨架阶段直接调用统一入口，技术栈内部分支在 justfile 内处理
+just check "$tid" || fail "just check ${tid} 未通过，提交已阻断"
+exit 0

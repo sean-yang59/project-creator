@@ -1,0 +1,12 @@
+# 本地/临时产物
+.DS_Store
+*.log
+tmp/
+.local/
+
+# 不要提交真实项目的证据文件
+metrics/evidence/*.log
+
+# Python 缓存（若将来用脚本维护工具）
+__pycache__/
+*.pyc

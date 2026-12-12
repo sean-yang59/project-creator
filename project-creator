@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# project-creator —— 交互式项目骨架生成器（自包含版）
+# 依据：AI 辅助开发操作系统 §11 第 1 周（完整骨架 = 开发操作系统骨架 + 语言级脚手架）
+# 行为：在当前目录创建「项目名」文件夹（中文转拼音 kebab-case），选类型后按定死的技术栈初始化。
+#
+# 自包含：所有模板随本脚本位于同一项目目录（./templates），不依赖外部数据文件。
+# 首次安装：以 --install 运行可把本脚本软链到 ~/.local/bin/project-creator（PATH 入口）。
+# 依赖：swift / python3 / git 均为 macOS 系统自带；缺失时给出明确安装指引。
+set -euo pipefail
+
+die() { echo "错误：$*" >&2; exit 1; }
+info() { echo "$*"; }
+
+# ---- 0. 定位自身（兼容软链调用）-------------------------------------------
+SELF="${BASH_SOURCE[0]}"
+# 用 python3 realpath 解析软链，确保软链调用时也能找到同目录的 templates
+SCRIPT_PATH="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$SELF" 2>/dev/null || printf '%s' "$SELF")"
+SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+PROJECT_ROOT="$SCRIPT_DIR"
+TPL_ROOT="${PROJECT_CREATOR_TEMPLATES:-$PROJECT_ROOT/templates}"
+COMMON="$TPL_ROOT/common"
+STACKS="$TPL_ROOT/stacks"
+
+TYPES=(web-spa web-fullstack node-api node-cli python macos static-site blank)
+
+usage() {
+  cat <<EOF
+用法：project-creator [--install|--uninstall|--check|--help]
+
+  （无参数）  交互式创建项目骨架
+  --install   把本工具链接到 ~/.local/bin/project-creator，供全局调用
+  --uninstall 移除全局入口软链
+  --check     自检依赖与模板完整性
+  --help      显示本帮助
+EOF
+}
+
+# ---- 首次安装：全局入口 ----------------------------------------------------
+install_entry() {
+  local bindir="$HOME/.local/bin" link="$HOME/.local/bin/project-creator"
+  mkdir -p "$bindir"
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    # 已是本脚本的软链则跳过；否则不覆盖，提示用户
+    if [ "$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$link" 2>/dev/null)" = "$SCRIPT_PATH" ]; then
+      info "全局入口已存在且指向本工具：$link"
+      return 0
+    fi
+    die "全局入口已存在但不是本工具的软链：$link（请手动处理后再安装）"
+  fi
+  ln -s "$SCRIPT_PATH" "$link"
+  info "✅ 已安装全局命令：$link -> $SCRIPT_PATH"
+  case ":$PATH:" in
+    *":$bindir:"*) ;;
+    *) info "提示：$bindir 不在当前 PATH，请在 shell 配置中追加：export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+  esac
+}
+
+uninstall_entry() {
+  local link="$HOME/.local/bin/project-creator"
+  if [ -L "$link" ]; then
+    rm -f "$link" && info "已移除全局入口：$link"
+  else
+    info "全局入口不是软链或不存在，未改动：$link"
+  fi
+}
+
+check_env() {
+  local rc=0
+  for c in python3 git swift; do
+    if command -v "$c" >/dev/null 2>&1; then
+      info "  [OK] $c"
+    else
+      info "  [缺失] $c"
+      case "$c" in
+        swift) info "         macOS 自带；若缺失请安装 Xcode 命令行工具：xcode-select --install" ;;
+        *)     info "         请通过系统包管理器安装：$c" ;;
+      esac
+      rc=1
+    fi
+  done
+  [ -d "$COMMON" ] && info "  [OK] 通用模板：$COMMON" || { info "  [缺失] 通用模板：$COMMON"; rc=1; }
+  [ -d "$STACKS" ] && info "  [OK] 类型模板：$STACKS" || { info "  [缺失] 类型模板：$STACKS"; rc=1; }
+  for t in "${TYPES[@]}"; do
+    [ -f "$STACKS/$t/stack.conf" ] || { info "  [缺失] 类型配置：$t/stack.conf"; rc=1; }
+  done
+  return $rc
+}
+
+case "${1:-}" in
+  --install)   install_entry; exit 0 ;;
+  --uninstall) uninstall_entry; exit 0 ;;
+  --check)     check_env && info "自检通过" || die "自检未通过"; exit 0 ;;
+  --help|-h)   usage; exit 0 ;;
+  "")          ;;
+  *)           die "未知参数：$1（用 --help 查看用法）" ;;
+esac
+
+# ---- 1. 环境自检（创建前）--------------------------------------------------
+[ -d "$COMMON" ] || die "模板库缺失：$COMMON（项目不完整，请确认 templates/ 随本脚本一起存在）"
+command -v swift >/dev/null 2>&1 || die "需要 macOS swift（Foundation）做中文转拼音；缺失请运行 xcode-select --install"
+command -v python3 >/dev/null 2>&1 || die "需要 python3（macOS 自带）做占位符替换"
+command -v git >/dev/null 2>&1 || die "需要 git（macOS 自带）初始化项目仓库"
+
+# ---- 2. 项目名 -------------------------------------------------------------
+echo "══════════════════════════════════════"
+echo " project-creator · 新建项目骨架"
+echo "══════════════════════════════════════"
+printf '项目名称（中文或英文）：'
+IFS= read -r PROJECT_NAME
+[ -n "$PROJECT_NAME" ] || die "项目名不能为空"
+
+# 转拼音 + kebab-case：中文走 Foundation .toLatin→stripDiacritics；英文原样。
+slugify() {
+  local raw="$1" latin plain
+  latin="$(PROJECT_RAW="$raw" swift -e '
+    import Foundation
+    let s = ProcessInfo.processInfo.environment["PROJECT_RAW"] ?? ""
+    let l = s.applyingTransform(.toLatin, reverse: false) ?? s
+    print(l.applyingTransform(.stripDiacritics, reverse: false) ?? l)
+  ' 2>/dev/null)"
+  plain="$(printf '%s' "$latin" | tr '[:upper:]' '[:lower:]' \
+    | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//; s/-{2,}/-/g')"
+  printf '%s' "$plain"
+}
+
+SLUG="$(slugify "$PROJECT_NAME")"
+[ -n "$SLUG" ] || die "无法从项目名生成有效目录名：'$PROJECT_NAME'"
+
+MODULE="$(printf '%s' "$SLUG" | tr '-' '_')"
+PASCAL="$(printf '%s' "$SLUG" | awk -F'-' '{for(i=1;i<=NF;i++) printf "%s%s", toupper(substr($i,1,1)), substr($i,2)}')"
+
+# ---- 3. 选择项目类型 -------------------------------------------------------
+echo
+echo "项目类型（选一个，技术栈已定死）："
+echo "  1) Web 前端 SPA        Vite + React + TS + pnpm + Vitest + ESLint/Prettier"
+echo "  2) Web 全栈            Next.js + TS + pnpm + Prisma(SQLite) + Vitest"
+echo "  3) 后端 API            Fastify + TS + pnpm + Vitest + Zod"
+echo "  4) CLI 工具            TS + tsup + pnpm + Vitest + Commander"
+echo "  5) Python 脚本/数据    uv + Python + pytest + ruff"
+echo "  6) macOS 原生          Swift + SwiftUI + SwiftData + SwiftPM"
+echo "  7) 静态内容站/博客     VitePress + Markdown + pnpm"
+echo "  8) 空白                仅 AI 开发操作系统骨架，技术栈自填"
+printf '请输入序号 [1-8]：'
+IFS= read -r CHOICE
+case "$CHOICE" in
+  1) TYPE=web-spa ;; 2) TYPE=web-fullstack ;; 3) TYPE=node-api ;; 4) TYPE=node-cli ;;
+  5) TYPE=python ;; 6) TYPE=macos ;; 7) TYPE=static-site ;; 8) TYPE=blank ;;
+  *) die "无效序号：$CHOICE" ;;
+esac
+
+CONF="$STACKS/$TYPE/stack.conf"
+[ -f "$CONF" ] || die "类型配置缺失：$CONF"
+# shellcheck source=/dev/null
+source "$CONF"
+
+# ---- 4. 冲突检查 -----------------------------------------------------------
+TARGET="$PWD/$SLUG"
+[ ! -e "$TARGET" ] || die "当前目录已存在 '$SLUG'，未覆盖。请先处理再重试。"
+
+# ---- 5. 生成骨架 -----------------------------------------------------------
+echo
+echo "→ 创建目录：$SLUG"
+mkdir -p "$TARGET"
+
+cp -R "$COMMON/." "$TARGET/"
+
+STARTER="$STACKS/$TYPE/starter"
+if [ -d "$STARTER" ]; then
+  cp -R "$STARTER/." "$TARGET/"
+fi
+
+# 5.1 替换路径名占位符（目录名 + 文件名），自底向上遍历
+python3 - "$TARGET" "$SLUG" "$MODULE" "$PASCAL" <<'PY'
+import os, sys
+root, slug, module, pascal = sys.argv[1:5]
+repl = [('__SLUG__', slug), ('__MODULE__', module), ('__PASCAL__', pascal)]
+for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for name in list(dirnames) + list(filenames):
+        new = name
+        for k, v in repl:
+            if k in new:
+                new = new.replace(k, v)
+        if new != name:
+            os.rename(os.path.join(dirpath, name), os.path.join(dirpath, new))
+PY
+
+# 5.2 注入 justfile 技术栈命令区与 DEPS_READY
+python3 - "$TARGET/justfile" "$DEPS_READY" "$STACK_COMMANDS" <<'PY'
+import sys
+path, deps, cmds = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(path, encoding='utf-8').read()
+s = s.replace('__DEPS_READY__', deps).replace('__STACK_COMMANDS__', cmds)
+open(path, 'w', encoding='utf-8').write(s)
+PY
+
+# 5.3 替换文件内容占位符
+python3 - "$TARGET" "$PROJECT_NAME" "$SLUG" "$MODULE" "$PASCAL" <<'PY'
+import os, sys
+root, name, slug, module, pascal = sys.argv[1:6]
+repl = {'__PROJECT_NAME__': name, '__SLUG__': slug, '__MODULE__': module, '__PASCAL__': pascal}
+skip_dirs = {'.git'}
+for dirpath, dirnames, filenames in os.walk(root):
+    dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+    for fn in filenames:
+        p = os.path.join(dirpath, fn)
+        try:
+            with open(p, encoding='utf-8') as f:
+                s = f.read()
+        except (UnicodeDecodeError, IsADirectoryError):
+            continue
+        orig = s
+        for k, v in repl.items():
+            s = s.replace(k, v)
+        if s != orig:
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(s)
+PY
+
+printf '%s\n' "$GITIGNORE" > "$TARGET/.gitignore"
+
+cat > "$TARGET/PROJECT.md" <<EOF
+# $PROJECT_NAME
+
+- 目录名（slug）：\`$SLUG\`
+- 项目类型：$STACK_NAME
+- 默认技术栈：$STACK_DESC
+- 依赖安装：\`$INSTALL_HINT\`
+- 门禁：\`just check T-001\`（装好依赖后运行；未装依赖时各 gate 显示 SKIP）
+
+> 本仓库其余文件（justfile / .githooks / prompts / metrics / specs / tasks）
+> 为 AI 辅助开发操作系统骨架，详见 README.md。
+EOF
+
+chmod +x "$TARGET/scripts/"*.sh "$TARGET/.githooks/"*.sh "$TARGET/.githooks/post-merge" "$TARGET/.githooks/pre-commit" 2>/dev/null || true
+( cd "$TARGET" && git init -q && git config core.hooksPath .githooks )
+
+echo
+echo "✅ 完成：$TARGET"
+echo "   类型：$STACK_NAME"
+echo "   技术栈：$STACK_DESC"
+echo "   下一步：cd $SLUG && $INSTALL_HINT && just check T-001"
